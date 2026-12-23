@@ -14,6 +14,7 @@ import (
 	"github.com/tetedu/tuitio-backend/internal/activity"
 	"github.com/tetedu/tuitio-backend/internal/metrics"
 	"github.com/tetedu/tuitio-backend/internal/store"
+	"github.com/tetedu/tuitio-backend/internal/webhook"
 )
 
 // defaultReadyMaxStale is how long the indexer may go without advancing before
@@ -32,6 +33,18 @@ type Server struct {
 	broker        *activity.Broker
 	readyMaxStale time.Duration
 	statsCacheTTL time.Duration
+
+	// Per-category request budgets, set by WithTimeouts.
+	timeoutShort  time.Duration
+	timeoutMedium time.Duration
+	timeoutLong   time.Duration
+
+	// adminToken, when non-empty, guards every /api/admin route.
+	adminToken string
+	// prober and webhooks feed the admin dashboard. Both are optional.
+	prober           rpcProber
+	webhooks         *webhook.Queue
+	retentionSeconds int
 }
 
 func New(st *store.Store) *Server {
@@ -86,6 +99,15 @@ func (s *Server) routes() []route {
 		{"GET", "/api/activity/stream", s.activityStream},
 		{"GET", "/api/stats", s.stats},
 		{"GET", "/api/indexer", s.indexer},
+		{"GET", "/api/admin/dashboard", s.healthDashboard},
+		{"GET", "/api/admin/gaps", s.gaps},
+		{"GET", "/api/admin/grants/deleted", s.deletedGrants},
+		{"DELETE", "/api/admin/grants/{id}", s.deleteGrant},
+		{"POST", "/api/admin/grants/{id}/restore", s.restoreGrant},
+		{"GET", "/api/admin/institutions/deleted", s.deletedInstitutions},
+		{"DELETE", "/api/admin/institutions/{address}", s.deleteInstitution},
+		{"POST", "/api/admin/institutions/{address}/restore", s.restoreInstitution},
+		{"POST", "/api/admin/purge", s.purge},
 		{"GET", "/openapi.json", s.openapi},
 	}
 }
@@ -107,7 +129,7 @@ func (s *Server) routesMux() *http.ServeMux {
 // Routes returns the instrumented API route table. Every request is timed and
 // the Prometheus scrape endpoint at /metrics is served alongside the API.
 func (s *Server) Routes() http.Handler {
-	return metrics.MetricsMiddleware(s.routesMux())
+	return metrics.MetricsMiddleware(s.timeoutMiddleware(s.routesMux()))
 }
 
 // index describes the service at the root path. This API is headless, so
@@ -132,6 +154,15 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 			"GET /api/activity/stream",
 			"GET /api/stats",
 			"GET /api/indexer",
+			"GET /api/admin/dashboard",
+			"GET /api/admin/gaps",
+			"GET /api/admin/grants/deleted",
+			"DELETE /api/admin/grants/{id}",
+			"POST /api/admin/grants/{id}/restore",
+			"GET /api/admin/institutions/deleted",
+			"DELETE /api/admin/institutions/{address}",
+			"POST /api/admin/institutions/{address}/restore",
+			"POST /api/admin/purge",
 			"GET /metrics",
 			"GET /openapi.json",
 		},

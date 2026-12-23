@@ -306,7 +306,7 @@ func TestIndexerStatusReportsProgressAndGaps(t *testing.T) {
 		t.Error("gap reported when none happened")
 	}
 
-	if err := st.RecordGap(ctx, 4000000, 4674323); err != nil {
+	if _, err := st.RecordGap(ctx, 4000000, 4674323); err != nil {
 		t.Fatalf("record gap: %v", err)
 	}
 	status, err = st.IndexerStatus(ctx)

@@ -68,6 +68,14 @@ func (b *Broker) Subscribe() (<-chan Event, func()) {
 	return ch, cancel
 }
 
+// Subscribers reports how many live connections are currently attached. The
+// admin dashboard shows it, so a stuck stream is visible as a leaked count.
+func (b *Broker) Subscribers() int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return len(b.subscribers)
+}
+
 // Publish delivers ev to every subscriber. It returns once all subscribers
 // have been offered the event. Slow subscribers drop their oldest buffered
 // event rather than stalling the publisher, so the buffer always holds the

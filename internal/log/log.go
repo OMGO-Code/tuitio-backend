@@ -146,6 +146,12 @@ func LogConfig(ctx context.Context, c config.Config) {
 		"database_url_set", c.DatabaseURL != "",
 		"db_max_conns", c.DBMaxConns,
 		"db_max_conn_lifetime_seconds", c.DBMaxConnLifetimeSeconds,
+		"request_timeout_short_ms", c.RequestTimeoutShort.Milliseconds(),
+		"request_timeout_medium_ms", c.RequestTimeoutMedium.Milliseconds(),
+		"request_timeout_long_ms", c.RequestTimeoutLong.Milliseconds(),
+		"soft_delete_retention_seconds", c.SoftDeleteRetentionSeconds,
+		"webhook_enabled", c.WebhookURL != "",
+		"admin_token_set", c.AdminToken != "",
 		"log_level", levelVar.Level().String(),
 	)
 }

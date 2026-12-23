@@ -140,13 +140,14 @@ func nextCursorFromOverflow[T any](rows []T, limit int, encode func(T) string) (
 // institution set grows.
 func (s *Store) InstitutionsPage(ctx context.Context, cursor string, limit int) ([]Institution, string, error) {
 	args := []any{}
-	query := `SELECT address, payout, name, country, status, registered_at FROM institutions`
+	query := `SELECT address, payout, name, country, status, registered_at FROM institutions
+		WHERE deleted_at IS NULL`
 	if cursor != "" {
 		reg, addr, err := DecodeInstitutionCursor(cursor)
 		if err != nil {
 			return nil, "", err
 		}
-		query += ` WHERE (registered_at, address) < ($1, $2)`
+		query += ` AND (registered_at, address) < ($1, $2)`
 		args = append(args, reg, addr)
 	}
 	query += ` ORDER BY registered_at DESC, address DESC LIMIT $` + strconv.Itoa(len(args)+1)
@@ -182,7 +183,8 @@ func (s *Store) GrantsPage(ctx context.Context, sponsor, institution, status, cu
 		SELECT grant_id, sponsor, beneficiary, institution, token, term_amount, terms_total, next_term, status, created_at,
 		       CASE WHEN status = 'active' THEN term_amount * (terms_total - next_term) ELSE 0 END AS locked_amount
 		FROM grants
-		WHERE ($1 = '' OR sponsor = $1)
+		WHERE deleted_at IS NULL
+		  AND ($1 = '' OR sponsor = $1)
 		  AND ($2 = '' OR institution = $2)
 		  AND ($3 = '' OR status = $3)`
 	if cursor != "" {

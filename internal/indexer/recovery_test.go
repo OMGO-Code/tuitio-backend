@@ -151,7 +151,10 @@ func TestIndexerDoesNotSpinOnRepeatedRangeErrors(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatal("pollOnce did not return: it is spinning on the range error")
 	}
-	if calls > 2 {
-		t.Errorf("expected at most one jump attempt, got %d calls", calls)
+	// Bounded, not spinning: the failing poll, one targeted backfill attempt of
+	// the gap, then the retry that sees `jumped` set and returns. Any more than
+	// that would mean the loop is retrying the refused range.
+	if calls > 3 {
+		t.Errorf("expected a bounded number of attempts (poll, backfill, retry), got %d calls", calls)
 	}
 }

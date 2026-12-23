@@ -35,6 +35,18 @@ var (
 		Name: "tuitio_http_requests_total",
 		Help: "Total number of API requests handled, labelled by method and status code.",
 	}, []string{"method", "code"})
+	indexerGaps = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "tuitio_indexer_gaps_total",
+		Help: "Ledger-range gaps the indexer detected, labelled by how they were resolved.",
+	}, []string{"outcome"})
+	indexerGapLedgers = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "tuitio_indexer_gap_ledgers",
+		Help: "Ledgers missing from the read model in the most recent detected gap.",
+	})
+	httpTimeouts = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "tuitio_http_request_timeouts_total",
+		Help: "Requests that exceeded their category budget and were answered with 504, by category.",
+	}, []string{"category"})
 	httpRequestDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "tuitio_http_request_duration_seconds",
 		Help:    "API request latency in seconds, labelled by method and status code.",
@@ -49,7 +61,37 @@ func init() {
 		httpInFlight,
 		httpRequestsTotal,
 		httpRequestDuration,
+		indexerGaps,
+		indexerGapLedgers,
+		httpTimeouts,
 	)
+}
+
+// Gap outcome labels. A gap is "recovered" when the targeted backfill read the
+// whole missing range, "partial" when it read only part of it, and
+// "unrecoverable" when the RPC no longer retains the range at all.
+const (
+	GapRecovered     = "recovered"
+	GapPartial       = "partial"
+	GapUnrecoverable = "unrecoverable"
+)
+
+// RecordGap counts one detected ledger gap and records its size. It is the
+// metric counterpart of the structured gap log line, so an alert can fire on
+// silent data loss without parsing logs.
+func RecordGap(from, to int64, outcome string) {
+	indexerGaps.WithLabelValues(outcome).Inc()
+	missing := to - from + 1
+	if missing < 0 {
+		missing = 0
+	}
+	indexerGapLedgers.Set(float64(missing))
+}
+
+// RecordTimeout counts one request that overran its category budget and was
+// answered with 504 Gateway Timeout.
+func RecordTimeout(category string) {
+	httpTimeouts.WithLabelValues(category).Inc()
 }
 
 // SetIndexerLag records how far the indexer is behind. A negative lag (the

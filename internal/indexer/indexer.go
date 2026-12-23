@@ -12,6 +12,7 @@ import (
 	"github.com/tetedu/tuitio-backend/internal/metrics"
 	"github.com/tetedu/tuitio-backend/internal/rpc"
 	"github.com/tetedu/tuitio-backend/internal/store"
+	"github.com/tetedu/tuitio-backend/internal/webhook"
 )
 
 // Indexer polls the Soroban RPC for contract events and folds them into the
@@ -25,6 +26,9 @@ type Indexer struct {
 	poll        time.Duration
 	startLedger uint32
 	broker      *activity.Broker
+	// webhooks, if set, receives every recorded activity as a queued
+	// delivery. It is a pointer so the unset case is a no-op.
+	webhooks *webhook.Queue
 	// onGap, if set, is invoked right after a skipped-history gap is detected
 	// and recorded. It is the natural trigger for a reconciliation pass. The
 	// indexer never blocks on it: handlers should return quickly (e.g. fire a
@@ -42,8 +46,15 @@ func (ix *Indexer) SetBroker(b *activity.Broker) {
 	ix.broker = b
 }
 
-// SetGapHandler registers a callback invoked when the indexer has to skip
-// history it can no longer read. A nil handler (the default) disables it.
+// SetWebhookQueue attaches an outbound webhook queue. When set, every activity
+// the indexer records is also enqueued for delivery. Enqueue never blocks.
+func (ix *Indexer) SetWebhookQueue(q *webhook.Queue) {
+	ix.webhooks = q
+}
+
+// SetGapHandler registers a callback invoked when the indexer had to skip
+// history it can no longer read and could not fully recover it. A nil handler
+// (the default) disables it.
 func (ix *Indexer) SetGapHandler(f func(ctx context.Context)) {
 	ix.onGap = f
 }
@@ -114,19 +125,13 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 			// same doomed range is retried forever and the read model
 			// silently freezes.
 			if errors.As(err, &re) && !jumped {
-				slog.Default().WarnContext(ctx, "indexer cursor outside retention window; skipping forward",
-					"cursor", cursor, "oldest", re.Oldest, "newest", re.Newest, "new_cursor", int64(re.Oldest)-1)
-				if err := ix.store.SetCursor(ctx, int64(re.Oldest)-1); err != nil {
-					slog.Default().ErrorContext(ctx, "indexer set cursor", "cursor", int64(re.Oldest)-1, "error", err)
-					return
-				}
-				if err := ix.store.RecordGap(ctx, cursor, int64(re.Oldest)); err != nil {
-					slog.Default().ErrorContext(ctx, "indexer record gap", "error", err)
-				}
-				// The gap is the exact moment a reconciliation pass is needed;
-				// surface it to a registered handler (e.g. to trigger one)
-				// without blocking the indexer loop.
-				if ix.onGap != nil {
+				slog.Default().WarnContext(ctx, "indexer cursor outside retention window; backfilling gap",
+					"cursor", cursor, "oldest", re.Oldest, "newest", re.Newest)
+				// Read only the missing range instead of throwing it away, and
+				// move the cursor past it. reconcile is only required when the
+				// RPC no longer retains part of the range at all.
+				outcome := ix.recoverGap(ctx, cursor+1, int64(re.Oldest)-1)
+				if outcome != metrics.GapRecovered && ix.onGap != nil {
 					ix.onGap(ctx)
 				}
 				// Only one jump per poll, so a persistently bad range cannot
@@ -316,6 +321,17 @@ func (ix *Indexer) recordActivity(ctx context.Context, events []rpc.Event) {
 		if err := ix.store.RecordActivity(ctx, int64(ev.Ledger), ev.TxHash, ev.ContractID, name, decoded, ev.Value); err != nil {
 			slog.Default().ErrorContext(ctx, "indexer record activity", "ledger", ev.Ledger, "error", err)
 			return
+		}
+		if ix.webhooks != nil && ix.webhooks.Enabled() {
+			payload, _ := json.Marshal(decoded)
+			ix.webhooks.Enqueue(webhook.Delivery{
+				Event:    name,
+				Ledger:   int64(ev.Ledger),
+				TxHash:   ev.TxHash,
+				Contract: ev.ContractID,
+				Payload:  payload,
+				QueuedAt: time.Now().UTC(),
+			})
 		}
 		if ix.broker != nil {
 			if raw, mErr := json.Marshal(decoded); mErr == nil {
