@@ -23,13 +23,63 @@ import (
 	"github.com/tetedu/tuitio-backend/internal/testfixtures"
 )
 
+// fakeRPC is a minimal rpcPinger for exercising GET /healthz/rpc without a
+// real Soroban RPC endpoint.
+type fakeRPC struct{ err error }
+
+func (f fakeRPC) Ping(ctx context.Context) error { return f.err }
+
+// TestHealthRPCUnconfiguredReports503 asserts the endpoint fails closed when
+// no RPC client was attached, matching how /healthz behaves without a store.
+func TestHealthRPCUnconfiguredReports503(t *testing.T) {
+	srv := &Server{}
+	rec := httptest.NewRecorder()
+	srv.healthRPC(rec, httptest.NewRequest(http.MethodGet, "/healthz/rpc", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rec.Code)
+	}
+}
+
+// TestHealthRPCReachable asserts a healthy RPC client reports 200, distinct
+// from the database check in /healthz.
+func TestHealthRPCReachable(t *testing.T) {
+	srv := &Server{rpc: fakeRPC{}}
+	rec := httptest.NewRecorder()
+	srv.healthRPC(rec, httptest.NewRequest(http.MethodGet, "/healthz/rpc", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+}
+
+// TestHealthRPCUnreachableReports503 asserts an RPC error — the scenario this
+// issue exists to diagnose — surfaces as 503 with the error visible in the body,
+// without touching the database check at all.
+func TestHealthRPCUnreachableReports503(t *testing.T) {
+	srv := &Server{rpc: fakeRPC{err: errors.New("dial tcp: connection refused")}}
+	rec := httptest.NewRecorder()
+	srv.healthRPC(rec, httptest.NewRequest(http.MethodGet, "/healthz/rpc", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rec.Code)
+	}
+	var body map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if body["status"] != "unreachable" {
+		t.Errorf("status field = %q, want unreachable", body["status"])
+	}
+	if !strings.Contains(body["error"], "connection refused") {
+		t.Errorf("error field = %q, want it to mention the underlying error", body["error"])
+	}
+}
+
 // TestRoutesAreWired verifies every advertised route resolves to a handler
 // rather than a 404 from an unregistered pattern.
 func TestRoutesAreWired(t *testing.T) {
 	srv := &Server{store: nil}
 	mux := srv.routesMux()
 	paths := []string{
-		"/healthz", "/readyz", "/api/institutions", "/api/institutions/GTEST",
+		"/healthz", "/healthz/rpc", "/readyz", "/api/institutions", "/api/institutions/GTEST",
 		"/api/institutions/GTEST/stats",
 		"/api/institutions/GTEST/grants",
 		"/api/grants", "/api/grants/due", "/api/grants/0", "/api/grants/0/terms",

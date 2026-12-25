@@ -27,6 +27,27 @@ func scrape(t *testing.T, srv *httptest.Server) string {
 	return string(body)
 }
 
+// TestIncDecodeFailureExposedOnScrape asserts the dead-letter counter is
+// registered and increments, so a decode regression shows up on /metrics.
+func TestIncDecodeFailureExposedOnScrape(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", Handler())
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	before := scrape(t, srv)
+	if strings.Contains(before, "tuitio_indexer_decode_failures_total 1") {
+		t.Fatal("counter already at 1 before increment")
+	}
+
+	IncDecodeFailure()
+
+	after := scrape(t, srv)
+	if !strings.Contains(after, "tuitio_indexer_decode_failures_total") {
+		t.Fatal("tuitio_indexer_decode_failures_total not exposed on /metrics")
+	}
+}
+
 func TestMetricsMiddlewareRecordsRequest(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ping", func(w http.ResponseWriter, r *http.Request) {

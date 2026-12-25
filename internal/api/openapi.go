@@ -97,6 +97,16 @@ func openAPIPaths() map[string]any {
 				"responses":   map[string]any{"200": responseRef("Status")},
 			},
 		},
+		"/healthz/rpc": map[string]any{
+			"get": map[string]any{
+				"summary":     "RPC-reachability probe, distinct from the database check in /healthz",
+				"operationId": "getHealthzRpc",
+				"responses": map[string]any{
+					"200": responseRef("Status"),
+					"503": responseRef("Status"),
+				},
+			},
+		},
 		"/readyz": map[string]any{
 			"get": map[string]any{
 				"summary":     "Readiness probe (database reachable, indexer fresh and near the chain tip)",
