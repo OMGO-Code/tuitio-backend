@@ -48,6 +48,9 @@ type Server struct {
 	grantReader    grantStateReader
 	reload         func() error
 
+	rateLimitPerMinute int
+	rateLimitBurst     int
+
 	admins           []adminIdentity
 	triggerReconcile func() bool
 }
@@ -64,6 +67,7 @@ type apiStore interface {
 	SubmitReview(context.Context, string, string, int, string) (store.Review, error)
 	GrantsPage(context.Context, string, string, string, string, int) ([]store.Grant, string, error)
 	GrantsPageFiltered(context.Context, store.GrantFilter, string, int) ([]store.Grant, string, error)
+	StatsTimeseries(context.Context, int) ([]store.TimeseriesPoint, error)
 	RecordAdminAudit(context.Context, store.AdminAudit) error
 	AdminAuditPage(context.Context, string, int) ([]store.AdminAudit, string, error)
 	GrantActivityPage(context.Context, int64, string, int) ([]store.Activity, string, error)
@@ -173,6 +177,24 @@ func (s *Server) SetActivityBroker(b *activity.Broker) *Server {
 	return s
 }
 
+// WithRateLimit enables per-client token-bucket rate limiting on the handler
+// built by RoutesWithCORS. perMinute is the sustained request budget per
+// client and burst is the bucket size; a non-positive perMinute disables
+// limiting. A non-positive burst falls back to perMinute.
+func (s *Server) WithRateLimit(perMinute, burst int) *Server {
+	if perMinute <= 0 {
+		s.rateLimitPerMinute = 0
+		s.rateLimitBurst = 0
+		return s
+	}
+	if burst < 1 {
+		burst = perMinute
+	}
+	s.rateLimitPerMinute = perMinute
+	s.rateLimitBurst = burst
+	return s
+}
+
 func (s *Server) SetReloadFunc(reload func() error) *Server {
 	s.reload = reload
 	return s
@@ -239,6 +261,7 @@ func (s *Server) apiRoutes() []route {
 		{"GET", "/subscriptions/stream", s.subscriptionStream},
 		{"DELETE", "/subscriptions/{id}", s.unsubscribe},
 		{"GET", "/stats", s.stats},
+		{"GET", "/stats/timeseries", s.statsTimeseries},
 		{"GET", "/indexer", s.indexer},
 		{"GET", "/webhooks", s.listWebhooks},
 		{"POST", "/webhooks", s.createWebhook},
@@ -344,6 +367,7 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 			"DELETE /api/v1/subscriptions/{id}",
 			"GET /api/v1/subscriptions/stream?address=",
 			"GET /api/v1/stats",
+			"GET /api/v1/stats/timeseries?days=",
 			"GET /api/v1/indexer",
 			"POST /api/v1/admin/grants/import",
 			"GET /api/v1/webhooks",
@@ -423,11 +447,16 @@ func readinessReason(st store.IndexerStatus, maxStale time.Duration, maxLag int6
 }
 
 func (s *Server) institutions(w http.ResponseWriter, r *http.Request) {
-	if !allowQueryParams(w, r, "limit", "cursor") {
+	if !allowQueryParams(w, r, "limit", "cursor", "fields") {
 		return
 	}
 	limit, cursor, ok := s.pageParams(w, r)
 	if !ok {
+		return
+	}
+	fields, err := parseFields(r.URL.Query().Get("fields"), jsonFieldNames(store.Institution{}))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if cursor != "" {
@@ -441,7 +470,11 @@ func (s *Server) institutions(w http.ResponseWriter, r *http.Request) {
 		writeInternal(w, r, "list institutions", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next, "next_url": nextPageURL(r, next)})
+	body := map[string]any{"items": items, "next_cursor": next, "next_url": nextPageURL(r, next)}
+	if fields != nil {
+		body["items"] = projectFields(items, fields)
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 func (s *Server) institution(w http.ResponseWriter, r *http.Request) {
@@ -577,11 +610,17 @@ func (s *Server) submitReviewRequest(w http.ResponseWriter, r *http.Request, req
 }
 
 func (s *Server) grants(w http.ResponseWriter, r *http.Request) {
-	if !allowQueryParams(w, r, "sponsor", "institution", "status", "beneficiary", "token", "limit", "cursor") {
+	if !allowQueryParams(w, r, "sponsor", "institution", "status", "beneficiary", "token", "limit", "cursor", "fields") {
 		return
 	}
 	limit, cursor, ok := s.pageParams(w, r)
 	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	fields, err := parseFields(q.Get("fields"), jsonFieldNames(store.Grant{}))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if cursor != "" {
@@ -590,7 +629,6 @@ func (s *Server) grants(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	q := r.URL.Query()
 	filter := store.GrantFilter{
 		Sponsor:     q.Get("sponsor"),
 		Institution: q.Get("institution"),
@@ -603,7 +641,11 @@ func (s *Server) grants(w http.ResponseWriter, r *http.Request) {
 		writeInternal(w, r, "list grants", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next, "next_url": nextPageURL(r, next)})
+	body := map[string]any{"items": items, "next_cursor": next, "next_url": nextPageURL(r, next)}
+	if fields != nil {
+		body["items"] = projectFields(items, fields)
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 // search matches an address prefix against institution addresses and against
@@ -650,7 +692,7 @@ func isAddressPrefix(q string) bool {
 // knows the time basis of the list. This reads the indexed model only; the
 // authoritative check still happens on-chain when sweep runs.
 func (s *Server) dueTerms(w http.ResponseWriter, r *http.Request) {
-	if !allowQueryParams(w, r, "as_of", "limit") {
+	if !allowQueryParams(w, r, "as_of", "limit", "fields") {
 		return
 	}
 	now := time.Now().Unix()
@@ -667,12 +709,21 @@ func (s *Server) dueTerms(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "limit must be an integer between 1 and 200")
 		return
 	}
+	fields, err := parseFields(r.URL.Query().Get("fields"), jsonFieldNames(store.DueTerm{}))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	items, err := s.store.DueTerms(r.Context(), now, limit)
 	if err != nil {
 		writeInternal(w, r, "due terms", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "as_of": now})
+	body := map[string]any{"items": items, "as_of": now}
+	if fields != nil {
+		body["items"] = projectFields(items, fields)
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 func (s *Server) grant(w http.ResponseWriter, r *http.Request) {
@@ -696,11 +747,16 @@ func (s *Server) grant(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) terms(w http.ResponseWriter, r *http.Request) {
-	if !allowQueryParams(w, r) {
+	if !allowQueryParams(w, r, "fields") {
 		return
 	}
 	id, ok := parseID(w, r.PathValue("id"))
 	if !ok {
+		return
+	}
+	fields, err := parseFields(r.URL.Query().Get("fields"), jsonFieldNames(store.Term{}))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if _, err := s.store.Grant(r.Context(), id); errors.Is(err, pgx.ErrNoRows) {
@@ -710,6 +766,10 @@ func (s *Server) terms(w http.ResponseWriter, r *http.Request) {
 	list, err := s.store.Terms(r.Context(), id)
 	if err != nil {
 		writeInternal(w, r, "list terms", err)
+		return
+	}
+	if fields != nil {
+		writeJSON(w, http.StatusOK, projectFields(list, fields))
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
@@ -943,11 +1003,16 @@ func (s *Server) grantLifecycle(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
-	if !allowQueryParams(w, r, "limit", "cursor") {
+	if !allowQueryParams(w, r, "limit", "cursor", "fields") {
 		return
 	}
 	limit, cursor, ok := s.pageParams(w, r)
 	if !ok {
+		return
+	}
+	fields, err := parseFields(r.URL.Query().Get("fields"), jsonFieldNames(store.Activity{}))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if cursor != "" {
@@ -965,7 +1030,11 @@ func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
 		logActivityCorrelation(r.Context(), "activity event served",
 			item.Ledger, item.TxHash, item.Contract, item.Event)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next, "next_url": nextPageURL(r, next)})
+	body := map[string]any{"items": items, "next_cursor": next, "next_url": nextPageURL(r, next)}
+	if fields != nil {
+		body["items"] = projectFields(items, fields)
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 // activityStream streams indexed activity as Server-Sent Events. Each event
@@ -1053,6 +1122,24 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+// statsTimeseries returns per-day counts of released, disputed and refunded
+// term events for the last ?days= days (default 30, capped at 365), so the
+// frontend can chart protocol activity over time. The series is contiguous and
+// oldest-first, with zeros for days that had no event.
+func (s *Server) statsTimeseries(w http.ResponseWriter, r *http.Request) {
+	days, err := store.ParseTimeseriesDays(r.URL.Query().Get("days"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "days must be an integer between 1 and 365")
+		return
+	}
+	series, err := s.store.StatsTimeseries(r.Context(), days)
+	if err != nil {
+		writeInternal(w, r, "stats timeseries", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"days": days, "series": series})
 }
 
 // indexer reports how far the event indexer has read and whether it ever had

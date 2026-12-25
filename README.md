@@ -51,6 +51,7 @@ them into a Postgres read model the frontend can query.
 | `DELETE /api/subscriptions/{id}` | unsubscribe (deletes the subscription and its queued notifications) |
 | `GET /api/subscriptions/stream?address=` | Server-Sent Events stream of queued notifications for a subscriber (text/event-stream) |
 | `GET /api/stats` | protocol counters |
+| `GET /api/stats/timeseries?days=` | daily `released` / `disputed` / `refunded` term counts from the activity feed, oldest first with zeros for quiet days (`days` default 30, max 365) |
 | `GET /api/indexer` | indexing progress, lag, skipped history, last reconciliation |
 | `POST /api/admin/reconcile` | admin: start a reconciliation pass in the background (`202` with `started` or `already_running`) |
 | `GET /api/admin/audit?limit=&cursor=` | admin: the audit trail, newest first, keyset-paginated on `id` |
