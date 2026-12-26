@@ -57,20 +57,88 @@ func Level() slog.Level {
 	return levelVar.Level()
 }
 
-// New builds a *slog.Logger from a LOG_FORMAT value. "json" selects the JSON
-// handler; anything else (including empty) selects the human-readable text
-// handler. Every record is run through a handler that injects the request id
-// from the context. The level is controlled by the process-wide levelVar so it
-// can be changed at runtime.
+// New builds a *slog.Logger from a LOG_FORMAT value. "text" selects the
+// human-readable text handler; JSON is the default. Every record is run through
+// a handler that injects the request id from the context. The level is
+// controlled by the process-wide levelVar so it can be changed at runtime.
 func New(format string) *slog.Logger {
 	opts := &slog.HandlerOptions{Level: &levelVar}
 	var h slog.Handler
-	if strings.EqualFold(format, "json") {
-		h = slog.NewJSONHandler(os.Stderr, opts)
-	} else {
+	if strings.EqualFold(strings.TrimSpace(format), "text") {
 		h = slog.NewTextHandler(os.Stderr, opts)
+	} else {
+		h = slog.NewJSONHandler(os.Stderr, opts)
 	}
-	return slog.New(&requestIDHandler{Handler: h})
+	base := slog.New(&redactingHandler{Handler: h}).With("service", "tuitio-backend")
+	return withRequestIDHandler(base)
+}
+
+// redactingHandler is a final guard against credentials accidentally added to
+// future log records. It removes the configured DATABASE_URL value and masks
+// credentials embedded in PostgreSQL URLs before records reach a handler.
+type redactingHandler struct {
+	slog.Handler
+}
+
+func (h *redactingHandler) Handle(ctx context.Context, r slog.Record) error {
+	r = r.Clone()
+	r.Message = redactString(r.Message)
+
+	attrs := make([]slog.Attr, 0, r.NumAttrs())
+	r.Attrs(func(a slog.Attr) bool {
+		attrs = append(attrs, sanitizeAttr(a))
+		return true
+	})
+	clean := slog.NewRecord(r.Time, r.Level, r.Message, r.PC)
+	clean.AddAttrs(attrs...)
+	return h.Handler.Handle(ctx, clean)
+}
+
+func sanitizeAttr(a slog.Attr) slog.Attr {
+	a.Value = sanitizeValue(a.Value)
+	return a
+}
+
+func sanitizeValue(v slog.Value) slog.Value {
+	switch v.Kind() {
+	case slog.KindString:
+		return slog.StringValue(redactString(v.String()))
+	case slog.KindGroup:
+		attrs := v.Group()
+		for i := range attrs {
+			attrs[i] = sanitizeAttr(attrs[i])
+		}
+		return slog.GroupValue(attrs...)
+	default:
+		return v
+	}
+}
+
+func redactString(s string) string {
+	if databaseURL := os.Getenv("DATABASE_URL"); databaseURL != "" {
+		s = strings.ReplaceAll(s, databaseURL, "[REDACTED]")
+	}
+	const marker = "postgres://"
+	for {
+		start := strings.Index(s, marker)
+		if start < 0 {
+			break
+		}
+		at := strings.Index(s[start+len(marker):], "@")
+		if at < 0 {
+			break
+		}
+		at += start + len(marker)
+		s = s[:start+len(marker)] + "[REDACTED]@" + s[at+1:]
+	}
+	return s
+}
+
+func withRequestIDHandler(l *slog.Logger) *slog.Logger {
+	if _, ok := l.Handler().(*requestIDHandler); ok {
+		return l
+	}
+	return slog.New(&requestIDHandler{Handler: l.Handler()})
 }
 
 // requestIDHandler copies the request id from the context onto every record so
@@ -125,9 +193,11 @@ func Default() *slog.Logger {
 
 // SetDefault replaces the process-wide logger. Used by tests to capture output.
 func SetDefault(l *slog.Logger) {
+	l = withRequestIDHandler(l)
 	defaultMu.Lock()
 	defaultL = l
 	defaultMu.Unlock()
+	slog.SetDefault(l)
 }
 
 // LogConfig emits the startup configuration with secrets redacted. The database
@@ -140,6 +210,7 @@ func LogConfig(ctx context.Context, c config.Config) {
 		"escrow_contract", c.EscrowContract,
 		"start_ledger", c.StartLedger,
 		"poll_seconds", c.PollSeconds,
+		"indexer_enabled", c.IndexerEnabled,
 		"port", c.Port,
 		"host", c.Host,
 		"allowed_origins", len(c.AllowedOrigins),
@@ -152,6 +223,7 @@ func LogConfig(ctx context.Context, c config.Config) {
 		"soft_delete_retention_seconds", c.SoftDeleteRetentionSeconds,
 		"webhook_enabled", c.WebhookURL != "",
 		"admin_token_set", c.AdminToken != "",
+		"admin_identities", len(c.AdminTokens),
 		"log_level", levelVar.Level().String(),
 	)
 }

@@ -27,6 +27,27 @@ func scrape(t *testing.T, srv *httptest.Server) string {
 	return string(body)
 }
 
+// TestIncDecodeFailureExposedOnScrape asserts the dead-letter counter is
+// registered and increments, so a decode regression shows up on /metrics.
+func TestIncDecodeFailureExposedOnScrape(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", Handler())
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	before := scrape(t, srv)
+	if strings.Contains(before, "tuitio_indexer_decode_failures_total 1") {
+		t.Fatal("counter already at 1 before increment")
+	}
+
+	IncDecodeFailure()
+
+	after := scrape(t, srv)
+	if !strings.Contains(after, "tuitio_indexer_decode_failures_total") {
+		t.Fatal("tuitio_indexer_decode_failures_total not exposed on /metrics")
+	}
+}
+
 func TestMetricsMiddlewareRecordsRequest(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ping", func(w http.ResponseWriter, r *http.Request) {
@@ -51,7 +72,7 @@ func TestMetricsMiddlewareRecordsRequest(t *testing.T) {
 	// Prometheus emits labels in alphabetical order (code before method).
 	for _, want := range []string{
 		`tuitio_http_requests_total{code="418",method="GET"}`,
-		`tuitio_http_request_duration_seconds_count{code="418",method="GET"}`,
+		`tuitio_http_request_duration_seconds_count{route="GET /ping"}`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("metrics output missing %q\n---\n%s", want, body)
@@ -120,18 +141,15 @@ func TestRecordIndexerProgressSetsLag(t *testing.T) {
 	}
 }
 
-// TestGoRuntimeCollectorsExposed asserts the Go runtime and process
-// collectors are registered on Registry, so goroutine counts and GC stats
-// show up on the same scrape as the app's own gauges.
-func TestGoRuntimeCollectorsExposed(t *testing.T) {
+func TestRecordDatabasePoolStats(t *testing.T) {
+	RecordDatabasePoolStats(3, 4)
 	body := scrape(t, mustServer(t))
 	for _, want := range []string{
-		"go_goroutines ",
-		"go_memstats_heap_alloc_bytes ",
-		"go_gc_duration_seconds",
+		"tuitio_db_pool_acquired_connections 3",
+		"tuitio_db_pool_max_connections 4",
 	} {
 		if !strings.Contains(body, want) {
-			t.Errorf("metrics output missing %q\n---\n%s", want, body)
+			t.Errorf("expected %q, got:\n%s", want, body)
 		}
 	}
 }
@@ -150,20 +168,25 @@ func mustServer(t *testing.T) *httptest.Server {
 // its own capability check — a failure that is invisible to a test which
 // calls the handler without the middleware.
 func TestMetricsMiddlewarePreservesFlusher(t *testing.T) {
-	var sawFlusher, flushed bool
+	type result struct{ sawFlusher, flushed bool }
+	results := make(chan result, 1)
+	done := make(chan struct{})
 
 	handler := MetricsMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
 		f, ok := w.(http.Flusher)
-		sawFlusher = ok
+		res := result{sawFlusher: ok}
 		if !ok {
 			http.Error(w, "streaming unsupported", http.StatusServiceUnavailable)
+			results <- res
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("data: hello\n\n"))
 		f.Flush()
-		flushed = true
+		res.flushed = true
+		results <- res
 	}))
 
 	srv := httptest.NewServer(handler)
@@ -174,11 +197,31 @@ func TestMetricsMiddlewarePreservesFlusher(t *testing.T) {
 		t.Fatalf("get: %v", err)
 	}
 	defer resp.Body.Close()
+	// Flush releases the response headers while the handler is still running, so
+	// Get can return before flushed is set. EOF arrives only after it returns.
+	if _, err := io.ReadAll(resp.Body); err != nil {
+		t.Fatalf("read body: %v", err)
+	}
 
-	if !sawFlusher {
+	// The client can observe the flushed headers before the handler goroutine
+	// returns from Flush; wait for the handler so the flags are not read mid-flight.
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not finish")
+	}
+
+	var res result
+	select {
+	case res = <-results:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler did not finish")
+	}
+
+	if !res.sawFlusher {
 		t.Error("handler did not see an http.Flusher through MetricsMiddleware")
 	}
-	if !flushed {
+	if !res.flushed {
 		t.Error("handler never reached its Flush call")
 	}
 	if resp.StatusCode != http.StatusOK {

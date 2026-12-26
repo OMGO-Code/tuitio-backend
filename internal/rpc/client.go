@@ -10,12 +10,16 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 )
 
 type Client struct {
-	url  string
-	http *http.Client
+	url           string
+	http          *http.Client
+	credentialsMu sync.RWMutex
+	credentials   []string
 }
 
 func New(url string) *Client {
@@ -23,6 +27,25 @@ func New(url string) *Client {
 		url:  url,
 		http: &http.Client{Timeout: 30 * time.Second},
 	}
+}
+
+func (c *Client) SetHTTPClient(client *http.Client) {
+	c.http = client
+}
+
+func (c *Client) SetCredentials(credentials []string) {
+	c.credentialsMu.Lock()
+	c.credentials = append([]string(nil), credentials...)
+	c.credentialsMu.Unlock()
+}
+
+func (c *Client) credential() string {
+	c.credentialsMu.RLock()
+	defer c.credentialsMu.RUnlock()
+	if len(c.credentials) == 0 {
+		return ""
+	}
+	return c.credentials[0]
 }
 
 type rpcRequest struct {
@@ -129,6 +152,14 @@ func (c *Client) call(ctx context.Context, method string, params rpcParams, out 
 		return fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if credential := c.credential(); credential != "" {
+		if strings.HasPrefix(strings.ToLower(credential), "bearer ") ||
+			strings.HasPrefix(strings.ToLower(credential), "basic ") {
+			req.Header.Set("Authorization", credential)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+credential)
+		}
+	}
 
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -159,6 +190,15 @@ func (c *Client) LatestLedger(ctx context.Context) (uint32, error) {
 		return res.LatestLedger, nil
 	}
 	return res.Sequence, nil
+}
+
+// Ping reports whether the Soroban RPC endpoint is reachable and answering
+// JSON-RPC calls, independent of whether the database behind the API is up.
+// It reuses getLatestLedger — the cheapest call the client already makes —
+// rather than adding a second RPC method just to probe liveness.
+func (c *Client) Ping(ctx context.Context) error {
+	_, err := c.LatestLedger(ctx)
+	return err
 }
 
 // Events returns contract events for the two Tuitio contracts starting at

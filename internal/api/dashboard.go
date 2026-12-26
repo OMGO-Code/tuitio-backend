@@ -109,9 +109,6 @@ type dashboardGapCheck struct {
 
 // healthDashboard serves GET /api/admin/dashboard.
 func (s *Server) healthDashboard(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
-		return
-	}
 	ctx := r.Context()
 	out := dashboard{GeneratedAt: time.Now().UTC(), Status: "ok"}
 

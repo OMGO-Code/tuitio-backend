@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Testnet contract addresses from .env.example, used in the recorded
@@ -243,6 +244,32 @@ func TestEventsPropagatesMalformedResponse(t *testing.T) {
 	}
 }
 
+// TestPingReachable asserts Ping succeeds against a responsive RPC endpoint,
+// reusing getLatestLedger's wire format rather than a bespoke probe.
+func TestPingReachable(t *testing.T) {
+	c, f := serveFixture(t, "getLatestLedger.json")
+
+	if err := c.Ping(context.Background()); err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+	if req := decodeRequest(t, f.lastReq); req.Method != "getLatestLedger" {
+		t.Errorf("method = %q, want getLatestLedger", req.Method)
+	}
+}
+
+// TestPingUnreachable asserts Ping surfaces a transport error distinctly,
+// which is exactly what GET /healthz/rpc reports to callers.
+func TestPingUnreachable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	url := srv.URL
+	srv.Close() // nothing is listening anymore
+	c := New(url)
+
+	if err := c.Ping(context.Background()); err == nil {
+		t.Fatal("expected an error, got nil")
+	}
+}
+
 func TestEventsPropagatesTransportError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	url := srv.URL
@@ -251,5 +278,31 @@ func TestEventsPropagatesTransportError(t *testing.T) {
 
 	if _, _, err := c.Events(context.Background(), 4571234, []string{registry}); err == nil {
 		t.Fatal("expected a transport error, got nil")
+	}
+}
+
+type waitingTransport struct {
+	cancelled chan struct{}
+}
+
+func (t *waitingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	<-req.Context().Done()
+	close(t.cancelled)
+	return nil, req.Context().Err()
+}
+
+func TestSlowRPCResponseHonorsClientTimeout(t *testing.T) {
+	transport := &waitingTransport{cancelled: make(chan struct{})}
+	c := New("https://rpc.example")
+	c.http = &http.Client{Timeout: 30 * time.Millisecond, Transport: transport}
+
+	_, _, err := c.Events(context.Background(), 4571234, []string{registry})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Events error = %v, want deadline exceeded", err)
+	}
+	select {
+	case <-transport.cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("timed out RPC request did not cancel its transport")
 	}
 }

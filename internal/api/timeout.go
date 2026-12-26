@@ -32,18 +32,20 @@ func (s *Server) WithTimeouts(short, medium, long time.Duration) *Server {
 	return s
 }
 
-// timeoutFor returns the budget and category name for a request path.
+// timeoutFor returns the budget and category name for a request path. The
+// checks are suffix- and prefix-based so the versioned routes (/api/v1/...)
+// land in the same category as their unversioned aliases.
 func (s *Server) timeoutFor(path string) (time.Duration, string) {
 	switch {
-	case path == "/api/activity/stream":
+	case strings.HasSuffix(path, "/activity/stream"), strings.HasSuffix(path, "/subscriptions/stream"):
 		return 0, CategoryStream
 	case path == "/metrics" || path == "/healthz" || path == "/readyz" || path == "/" || path == "/openapi.json":
 		return s.timeoutShort, CategoryShort
-	case path == "/api/stats" || path == "/api/indexer":
+	case strings.HasSuffix(path, "/stats"), strings.HasSuffix(path, "/stats/timeseries"), strings.HasSuffix(path, "/indexer"):
 		return s.timeoutLong, CategoryLong
-	case strings.HasPrefix(path, "/api/admin/"):
+	case strings.HasPrefix(path, "/api/admin/"), strings.Contains(path, "/admin/"):
 		return s.timeoutLong, CategoryLong
-	case path == "/api/institutions" || path == "/api/grants" || path == "/api/activity" || path == "/api/grants/due":
+	case strings.HasSuffix(path, "/institutions"), strings.HasSuffix(path, "/grants"), strings.HasSuffix(path, "/activity"), strings.HasSuffix(path, "/grants/due"):
 		return s.timeoutMedium, CategoryMedium
 	default:
 		return s.timeoutShort, CategoryShort
@@ -61,8 +63,25 @@ func (s *Server) timeoutFor(path string) (time.Duration, string) {
 func (s *Server) timeoutMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		budget, category := s.timeoutFor(r.URL.Path)
+		// A category with no configured budget falls back to the single
+		// request timeout, so WithRequestTimeout alone still bounds requests.
+		if budget <= 0 && category != CategoryStream {
+			budget = s.requestTimeout
+			if budget <= 0 {
+				budget = defaultRequestTimeout
+			}
+		}
 		if budget <= 0 || category == CategoryStream {
 			next.ServeHTTP(w, r)
+			return
+		}
+		// Admin routes are audited by a wrapper outside this middleware, and
+		// buffering their response here would let an early 504 skip the audit
+		// entry. Bound them with a plain context deadline instead.
+		if strings.HasPrefix(r.URL.Path, "/api/admin/") {
+			ctx, cancel := context.WithTimeout(r.Context(), budget)
+			defer cancel()
+			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
 

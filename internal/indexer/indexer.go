@@ -26,9 +26,12 @@ type Indexer struct {
 	poll        time.Duration
 	startLedger uint32
 	broker      *activity.Broker
-	// webhooks, if set, receives every recorded activity as a queued
-	// delivery. It is a pointer so the unset case is a no-op.
+	// webhooks, if set, posts every recorded activity to WEBHOOK_URL through
+	// an in-memory queue. It is a pointer so the unset case is a no-op.
 	webhooks *webhook.Queue
+	// service, if set, queues grant state changes for the database-backed
+	// webhook dispatcher.
+	service *webhook.Service
 	// onGap, if set, is invoked right after a skipped-history gap is detected
 	// and recorded. It is the natural trigger for a reconciliation pass. The
 	// indexer never blocks on it: handlers should return quickly (e.g. fire a
@@ -50,6 +53,12 @@ func (ix *Indexer) SetBroker(b *activity.Broker) {
 // the indexer records is also enqueued for delivery. Enqueue never blocks.
 func (ix *Indexer) SetWebhookQueue(q *webhook.Queue) {
 	ix.webhooks = q
+}
+
+// SetWebhookService attaches the webhook dispatcher. When set, every grant
+// state change applied by the indexer is queued for webhook delivery.
+func (ix *Indexer) SetWebhookService(svc *webhook.Service) {
+	ix.service = svc
 }
 
 // SetGapHandler registers a callback invoked when the indexer had to skip
@@ -118,6 +127,7 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 
 		events, latest, err := ix.rpc.Events(ctx, uint32(cursor+1), ix.contracts)
 		if err != nil {
+			metrics.RecordRPCError()
 			var re *rpc.RangeError
 			// The cursor has fallen outside the window of history the RPC
 			// retains — typically after the service was stopped for a while.
@@ -125,6 +135,7 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 			// same doomed range is retried forever and the read model
 			// silently freezes.
 			if errors.As(err, &re) && !jumped {
+
 				slog.Default().WarnContext(ctx, "indexer cursor outside retention window; backfilling gap",
 					"cursor", cursor, "oldest", re.Oldest, "newest", re.Newest)
 				// Read only the missing range instead of throwing it away, and
@@ -165,6 +176,10 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 			decoded, err := decodeEvent(ev)
 			if err != nil {
 				slog.Default().WarnContext(ctx, "indexer skipping undecodable event", "ledger", ev.Ledger, "error", err)
+				metrics.IncDecodeFailure()
+				if dlErr := ix.store.RecordDeadLetter(ctx, int64(ev.Ledger), ev.TxHash, ev.ContractID, ev, err.Error()); dlErr != nil {
+					slog.Default().ErrorContext(ctx, "indexer record dead letter", "ledger", ev.Ledger, "error", dlErr)
+				}
 				continue
 			}
 			if decoded == nil {
@@ -180,6 +195,9 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 			slog.Default().ErrorContext(ctx, "indexer apply events", "ledger", maxLedger, "count", len(applied), "error", err)
 			return
 		}
+		for _, a := range applied {
+			metrics.RecordEventApplied(a.Event)
+		}
 		if err := ix.store.RecordProgress(ctx, maxLedger, int64(latest)); err != nil {
 			slog.Default().ErrorContext(ctx, "indexer record progress", "error", err)
 		}
@@ -189,6 +207,7 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 			"ledger", maxLedger, "cursor", cursor, "events", len(events), "applied", len(applied), "latest", int64(latest))
 
 		ix.recordActivity(ctx, events)
+		ix.dispatchWebhooks(ctx, events)
 
 		if len(events) < 100 {
 			return // caught up
@@ -307,6 +326,58 @@ func eventName(ev rpc.Event) string {
 	return name
 }
 
+// dispatchWebhooks queues webhook events for every grant state change in the
+// batch that was just applied. The store dedupes by event identity, so a
+// replayed batch never queues duplicates.
+func (ix *Indexer) dispatchWebhooks(ctx context.Context, events []rpc.Event) {
+	if ix.service == nil {
+		return
+	}
+	for _, ev := range events {
+		named := eventName(ev)
+		if named == "" {
+			continue
+		}
+		decoded, err := Decode(named, ev.Topic, ev.Value)
+		if err != nil || decoded == nil {
+			continue
+		}
+		types, grantID := webhookTypes(decoded)
+		for _, typ := range types {
+			if err := ix.service.Notify(ctx, webhook.Event{
+				Type: typ, GrantID: grantID, Ledger: int64(ev.Ledger),
+				TxHash: ev.TxHash, Contract: ev.ContractID, Data: decoded,
+			}); err != nil {
+				slog.Default().ErrorContext(ctx, "indexer queue webhook",
+					"event", typ, "ledger", ev.Ledger, "error", err)
+			}
+		}
+	}
+}
+
+// webhookTypes maps a decoded contract event to the grant state change
+// webhook event types it produces, plus the grant id. Grant creation also
+// funds the escrow, so it emits both created and funded.
+func webhookTypes(decoded any) ([]string, int64) {
+	switch d := decoded.(type) {
+	case GrantCreated:
+		return []string{webhook.EventGrantCreated, webhook.EventGrantFunded}, int64(d.GrantID)
+	case TermAttested:
+		return []string{webhook.EventGrantAttested}, int64(d.GrantID)
+	case TermDisputed:
+		return []string{webhook.EventGrantDisputed}, int64(d.GrantID)
+	case TermReleased:
+		return []string{webhook.EventGrantReleased}, int64(d.GrantID)
+	case DisputeResolved:
+		if d.Released {
+			return []string{webhook.EventGrantReleased}, int64(d.GrantID)
+		}
+	case GrantCancelled:
+		return []string{webhook.EventGrantCancelled}, int64(d.GrantID)
+	}
+	return nil, 0
+}
+
 func (ix *Indexer) recordActivity(ctx context.Context, events []rpc.Event) {
 	for _, ev := range events {
 		name := eventName(ev)
@@ -317,12 +388,23 @@ func (ix *Indexer) recordActivity(ctx context.Context, events []rpc.Event) {
 		if err != nil || decoded == nil {
 			continue
 		}
+		var ledgerClosedAt time.Time
+		if ev.LedgerClosedAt != "" {
+			parsed, err := time.Parse(time.RFC3339Nano, ev.LedgerClosedAt)
+			if err != nil {
+				slog.Default().WarnContext(ctx, "indexer invalid ledger close time",
+					"ledger", ev.Ledger, "event_id", ev.ID, "value", ev.LedgerClosedAt, "error", err)
+			} else {
+				ledgerClosedAt = parsed
+			}
+		}
 		// GrantCreated arrives without a timestamp; use the attested-free
 		// fields as-is. The activity row keeps the raw payload.
-		if err := ix.store.RecordActivity(ctx, int64(ev.Ledger), ev.TxHash, ev.ContractID, name, decoded, ev.Value); err != nil {
+		if err := ix.store.RecordActivity(ctx, int64(ev.Ledger), ev.ID, ev.TxHash, ev.ContractID, name, decoded, ev.Value, ledgerClosedAt); err != nil {
 			slog.Default().ErrorContext(ctx, "indexer record activity", "ledger", ev.Ledger, "error", err)
 			return
 		}
+
 		if ix.webhooks != nil && ix.webhooks.Enabled() {
 			payload, _ := json.Marshal(decoded)
 			ix.webhooks.Enqueue(webhook.Delivery{
@@ -334,6 +416,12 @@ func (ix *Indexer) recordActivity(ctx context.Context, events []rpc.Event) {
 				QueuedAt: time.Now().UTC(),
 			})
 		}
+		slog.Default().DebugContext(ctx, "indexer event recorded",
+			"ledger", ev.Ledger,
+			"tx_hash", ev.TxHash,
+			"contract", ev.ContractID,
+			"event", name,
+		)
 		if ix.broker != nil {
 			if raw, mErr := json.Marshal(decoded); mErr == nil {
 				ix.broker.Publish(activity.Event{

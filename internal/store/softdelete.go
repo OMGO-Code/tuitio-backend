@@ -54,7 +54,7 @@ func (s *Store) RestoreGrant(ctx context.Context, grantID int64) error {
 	if tag.RowsAffected() > 0 {
 		return nil
 	}
-	return s.restoreMiss(ctx, `SELECT deleted_at FROM grants WHERE grant_id = $1`, grantID)
+	return s.restoreMissGrant(ctx, grantID)
 }
 
 // SoftDeleteInstitution stamps deleted_at on an institution.
@@ -87,14 +87,23 @@ func (s *Store) RestoreInstitution(ctx context.Context, address string) error {
 	if tag.RowsAffected() > 0 {
 		return nil
 	}
-	return s.restoreMiss(ctx, `SELECT deleted_at FROM institutions WHERE address = $1`, address)
+	return s.restoreMissInstitution(ctx, address)
 }
 
-// restoreMiss turns a no-op restore into the right error: pgx.ErrNoRows when the
-// row does not exist at all, ErrNotDeleted when it exists and was never deleted.
-func (s *Store) restoreMiss(ctx context.Context, query string, arg any) error {
+// restoreMissGrant turns a no-op grant restore into the right error: pgx.ErrNoRows
+// when the row does not exist at all, ErrNotDeleted when it was never deleted.
+func (s *Store) restoreMissGrant(ctx context.Context, grantID int64) error {
 	var deletedAt *time.Time
-	if err := s.pool.QueryRow(ctx, query, arg).Scan(&deletedAt); err != nil {
+	if err := s.pool.QueryRow(ctx, `SELECT deleted_at FROM grants WHERE grant_id = $1`, grantID).Scan(&deletedAt); err != nil {
+		return err
+	}
+	return ErrNotDeleted
+}
+
+// restoreMissInstitution is the institution counterpart of restoreMissGrant.
+func (s *Store) restoreMissInstitution(ctx context.Context, address string) error {
+	var deletedAt *time.Time
+	if err := s.pool.QueryRow(ctx, `SELECT deleted_at FROM institutions WHERE address = $1`, address).Scan(&deletedAt); err != nil {
 		return err
 	}
 	return ErrNotDeleted
